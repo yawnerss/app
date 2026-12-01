@@ -3,18 +3,17 @@
 
 set -Eeuo pipefail
 
-# ==================================================
-#                 DRPH LINUX
-#       ALPINE + BASH + PROOT INSTALLER
-# ==================================================
+# =====================================================
+#                  DRPH LINUX INSTALLER
+#             Alpine Linux + PRoot Environment
+# =====================================================
 
 BASE="$HOME/alpine"
 ROOTFS="$BASE/rootfs"
 VERSION="3.24.4"
-ARCH="$(uname -m)"
 
-CYAN='\033[1;36m'
 GREEN='\033[1;32m'
+CYAN='\033[1;36m'
 YELLOW='\033[1;33m'
 RED='\033[1;31m'
 RESET='\033[0m'
@@ -41,69 +40,77 @@ status() {
     echo -e "${GREEN}[+] $1${RESET}"
 }
 
+warning() {
+    echo -e "${YELLOW}[!] $1${RESET}"
+}
+
 error() {
-    echo -e "${RED}[!] $1${RESET}"
+    echo -e "${RED}[ERROR] $1${RESET}"
     exit 1
 }
 
 banner
 
-# ==================================================
-# SYSTEM CHECK
-# ==================================================
+# =====================================================
+# SYSTEM REQUIREMENTS
+# =====================================================
 
-[[ "$ARCH" == "x86_64" ]] || error "Only x86_64 is supported."
+[[ "$(uname -m)" == "x86_64" ]] ||
+    error "This installer supports x86_64 only."
 
-for cmd in wget tar chmod mkdir; do
+for cmd in wget tar chmod mkdir cp; do
     command -v "$cmd" >/dev/null 2>&1 ||
         error "Missing host command: $cmd"
 done
 
 mkdir -p "$BASE" "$ROOTFS"
 
-# ==================================================
-# DOWNLOAD ALPINE
-# ==================================================
+# =====================================================
+# INSTALL ALPINE ROOTFS
+# Preserve existing installation
+# =====================================================
 
-if [[ ! -f "$BASE/.installed" ]]; then
+if [[ -x "$BASE/proot" && -f "$ROOTFS/etc/alpine-release" ]]; then
+
+    status "Existing Alpine installation detected."
+
+else
 
     status "Downloading Alpine Linux $VERSION..."
 
     wget -q --show-progress \
-      "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-${VERSION}-x86_64.tar.gz" \
-      -O "$BASE/alpine.tar.gz"
+    "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-${VERSION}-x86_64.tar.gz" \
+    -O "$BASE/alpine.tar.gz"
 
-    status "Extracting Alpine root filesystem..."
+    status "Extracting Alpine..."
+
+    mkdir -p "$ROOTFS"
 
     tar -xzf "$BASE/alpine.tar.gz" -C "$ROOTFS"
 
-    touch "$BASE/.installed"
-
-else
-    status "Existing Alpine installation detected."
 fi
 
-# ==================================================
-# DOWNLOAD PROOT
-# ==================================================
+# =====================================================
+# INSTALL PROOT
+# =====================================================
 
 if [[ ! -x "$BASE/proot" ]]; then
 
-    status "Downloading standalone PRoot..."
+    status "Downloading PRoot..."
 
     wget -q \
-      https://proot.gitlab.io/proot/bin/proot \
-      -O "$BASE/proot"
+    https://proot.gitlab.io/proot/bin/proot \
+    -O "$BASE/proot"
 
     chmod +x "$BASE/proot"
 
 fi
 
-# ==================================================
-# CONFIGURE REPOSITORIES
-# ==================================================
+# =====================================================
+# CONFIGURE ALPINE REPOSITORIES
+# =====================================================
 
-status "Configuring Alpine repositories..."
+status "Configuring repositories..."
 
 mkdir -p "$ROOTFS/etc/apk"
 
@@ -112,9 +119,36 @@ https://dl-cdn.alpinelinux.org/alpine/v3.24/main
 https://dl-cdn.alpinelinux.org/alpine/v3.24/community
 EOF
 
-# ==================================================
-# PROOT CONFIGURATION
-# ==================================================
+# =====================================================
+# DNS PATCH
+# IMPORTANT: Copy host DNS before APK commands
+# =====================================================
+
+status "Applying DNS configuration..."
+
+mkdir -p "$ROOTFS/etc"
+
+if [[ -f /etc/resolv.conf ]]; then
+
+    cp -L /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+
+else
+
+    warning "Host resolv.conf unavailable. Using fallback DNS."
+
+    cat > "$ROOTFS/etc/resolv.conf" <<'EOF'
+nameserver 8.8.8.8
+nameserver 8.8.4.4
+EOF
+
+fi
+
+echo "Alpine DNS configuration:"
+cat "$ROOTFS/etc/resolv.conf"
+
+# =====================================================
+# PROOT ARGUMENTS
+# =====================================================
 
 PROOT_ARGS=(
     -0
@@ -125,17 +159,23 @@ PROOT_ARGS=(
     -w /root
 )
 
-# ==================================================
-# INSTALL PACKAGES
-# ==================================================
+# =====================================================
+# UPDATE APK
+# =====================================================
 
-status "Installing Bash and DRPH utilities..."
+status "Updating Alpine package indexes..."
 
-"$BASE/proot" "${PROOT_ARGS[@]}" /bin/sh -c '
-set -e
+"$BASE/proot" "${PROOT_ARGS[@]}" \
+    /bin/sh -c 'apk update'
 
-apk update
+# =====================================================
+# INSTALL CORE TOOLS
+# =====================================================
 
+status "Installing DRPH core utilities..."
+
+"$BASE/proot" "${PROOT_ARGS[@]}" \
+    /bin/sh -c '
 apk add \
     bash \
     nano \
@@ -146,14 +186,12 @@ apk add \
     python3 \
     py3-pip \
     build-base \
-    openssh-client \
-    openssh-server \
+    openssh \
     iproute2 \
     net-tools \
     iputils \
     traceroute \
     bind-tools \
-    mtr \
     htop \
     procps \
     coreutils \
@@ -171,22 +209,31 @@ apk add \
     file \
     tree \
     jq \
-    nmap \
-    whois \
-    tcpdump \
     ca-certificates
 '
 
-# ==================================================
-# CREATE APT COMPATIBILITY WRAPPER
-# ==================================================
+# =====================================================
+# INSTALL OPTIONAL NETWORK TOOLS
+# =====================================================
 
-status "Configuring APT-style package commands..."
+status "Installing additional network utilities..."
+
+"$BASE/proot" "${PROOT_ARGS[@]}" \
+    /bin/sh -c '
+apk add mtr nmap whois tcpdump
+' || warning "Some optional network tools could not be installed."
+
+# =====================================================
+# APT COMPATIBILITY WRAPPER
+# APT-style commands translated to APK
+# =====================================================
+
+status "Creating APT compatibility command..."
 
 mkdir -p "$ROOTFS/usr/local/bin"
 
 cat > "$ROOTFS/usr/local/bin/apt" <<'APT'
-#!/bin/bash
+#!/bin/sh
 
 cmd="${1:-help}"
 
@@ -202,24 +249,26 @@ case "$cmd" in
 
     install)
         shift
-        args=()
+        args=""
 
         for arg in "$@"; do
             case "$arg" in
-                -y|--yes|-qq)
+                -y|--yes|-qq|--no-install-recommends)
                     ;;
                 *)
-                    args+=("$arg")
+                    args="$args $arg"
                     ;;
             esac
         done
 
-        [[ ${#args[@]} -gt 0 ]] || {
+        if [ -z "$args" ]; then
             echo "Usage: apt install package"
             exit 1
-        }
+        fi
 
-        exec apk add "${args[@]}"
+        # Intentional word splitting for package arguments
+        # shellcheck disable=SC2086
+        exec apk add $args
         ;;
 
     remove|uninstall)
@@ -257,9 +306,9 @@ APT
 
 chmod +x "$ROOTFS/usr/local/bin/apt"
 
-# ==================================================
+# =====================================================
 # BASH CONFIGURATION
-# ==================================================
+# =====================================================
 
 status "Configuring DRPH Bash..."
 
@@ -268,6 +317,7 @@ cat > "$ROOTFS/root/.bashrc" <<'BASHRC'
 export TERM="${TERM:-xterm-256color}"
 export EDITOR=nano
 export VISUAL=nano
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 export PS1='\[\e[1;32m\]root@DRPH\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]# '
 
@@ -282,6 +332,7 @@ alias pip='python3 -m pip'
 alias update='apt update && apt upgrade'
 
 drph_banner() {
+
     printf '\033[1;36m'
 
     cat <<'BANNER'
@@ -301,9 +352,9 @@ BANNER
     printf '\033[0m'
 
     echo "Welcome to DRPH Linux!"
-    echo "Shell: Bash"
-    echo "Package interface: apt compatibility"
-    echo "Default editor: nano"
+    echo "Shell       : Bash"
+    echo "Editor      : Nano"
+    echo "Package CLI : APT compatibility"
     echo
 }
 
@@ -317,9 +368,10 @@ if [ -f ~/.bashrc ]; then
 fi
 PROFILE
 
-# ==================================================
-# CREATE PERMANENT LAUNCHER
-# ==================================================
+# =====================================================
+# CREATE PERSISTENT DRPH LAUNCHER
+# Refresh DNS every launch
+# =====================================================
 
 status "Creating DRPH launcher..."
 
@@ -327,14 +379,22 @@ cat > "$HOME/drph" <<'LAUNCHER'
 #!/bin/bash
 
 BASE="$HOME/alpine"
+ROOTFS="$BASE/rootfs"
 
-if [[ ! -x "$BASE/proot" || ! -d "$BASE/rootfs" ]]; then
-    echo "DRPH is not installed."
+if [[ ! -x "$BASE/proot" || ! -d "$ROOTFS" ]]; then
+    echo "DRPH is not installed correctly."
     exit 1
 fi
 
+# Refresh DNS from host before entering Alpine
+mkdir -p "$ROOTFS/etc"
+
+if [[ -f /etc/resolv.conf ]]; then
+    cp -L /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+fi
+
 exec "$BASE/proot" -0 \
-    -r "$BASE/rootfs" \
+    -r "$ROOTFS" \
     -b /proc:/proc \
     -b /sys:/sys \
     -b /dev:/dev \
@@ -344,29 +404,36 @@ LAUNCHER
 
 chmod +x "$HOME/drph"
 
-# ==================================================
-# HOST SHORTCUT
-# ==================================================
+# =====================================================
+# HOST SHELL SHORTCUT
+# =====================================================
 
 if [[ -f "$HOME/.bashrc" ]] &&
    ! grep -Fq 'alias drph="$HOME/drph"' "$HOME/.bashrc"; then
+
     echo 'alias drph="$HOME/drph"' >> "$HOME/.bashrc"
+
 fi
 
-# ==================================================
-# COMPLETE
-# ==================================================
+# =====================================================
+# INSTALLATION COMPLETE
+# =====================================================
 
 echo
 echo -e "${GREEN}"
-echo "=========================================="
-echo "       DRPH LINUX INSTALLED!"
-echo "=========================================="
-echo " Alpine: $VERSION"
-echo " Shell: Bash"
-echo " Launcher: ~/drph"
-echo " Rootfs: ~/alpine/rootfs"
-echo "=========================================="
+echo "=============================================="
+echo "           DRPH LINUX INSTALLED!"
+echo "=============================================="
+echo " Alpine       : $VERSION"
+echo " Architecture : $ARCH"
+echo " Shell        : Bash"
+echo " Editor       : Nano"
+echo " Package CLI  : APT compatibility"
+echo " Launcher     : ~/drph"
+echo " Rootfs       : ~/alpine/rootfs"
+echo "=============================================="
 echo -e "${RESET}"
+
+status "Launching DRPH..."
 
 exec "$HOME/drph"
